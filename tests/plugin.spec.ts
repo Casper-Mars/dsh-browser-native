@@ -39,7 +39,7 @@ function fakeContext(): {
 
 describe('plugin shape', () => {
   it('declares the bundle id and the tools injection', () => {
-    expect(name).toBe('dsh-browser-native')
+    expect(name).toBe('@casper-mars/dsh-browser-native')
     expect(inject).toEqual(['tools'])
   })
 

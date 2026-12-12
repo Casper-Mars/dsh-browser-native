@@ -27,7 +27,7 @@ import { CdpSession } from './session.js'
 import { BROWSER_TOOL_NAMES, createBrowserTools } from './tools.js'
 
 /** Cordis plugin name; matches the id used in `cordis.patch.yml`. */
-export const name = 'dsh-browser-native'
+export const name = '@casper-mars/dsh-browser-native'
 
 /** The tools registry is the only service this plugin needs. */
 export const inject = ['tools']

@@ -89,7 +89,7 @@ check_one() {
     fi
 
     local missing=0
-    for needle in "id: dsh-browser-native" "name: dsh-browser-native"; do
+    for needle in "id: dsh-browser-native" "name: '@casper-mars/dsh-browser-native'"; do
       if ! grep -qF "$needle" "$work/dump.yml"; then
         err "组合结果缺少「$needle」"
         missing=1
