@@ -26,7 +26,22 @@ export const EXPECTED_TOOLS = [
   'browser_close',
 ]
 
+/**
+ * 工具清单方法：dsh 0.2.x 的 ctx.tools 只有 `definitions(scope?, toolSet?)`，
+ * dsh 0.3.0-rc.2 起改名并收窄为 `getAll(scope?)`（definitions 被移除）。
+ * 按新→旧顺序取第一个存在的方法，两个都没有才算契约变更。
+ */
+const TOOL_LIST_METHODS = ['getAll', 'definitions']
+
 const DEFAULT_TIMEOUT_MS = 90_000
+
+/**
+ * 关停等待上限：dsh 0.3.0-rc.2 起 runProfile 的 shutdown() 可能迟迟不 resolve，
+ * dsh 自己的兜底是 5s 后强退整个进程，会把后面的结论行一起吞掉（dsh-compat.sh
+ * 正是靠「运行时探针全部通过」这一行判定通过）。所以这里只等这么久，超时就继续
+ * 打印结论并自行退出——关停本来就「不覆盖断言结论」。
+ */
+const SHUTDOWN_TIMEOUT_MS = 3_000
 
 async function main() {
   const profile = process.env.PROBE_PROFILE ?? 'ci'
@@ -96,10 +111,15 @@ async function main() {
     }
 
     const tools = ctx.get('tools')
-    if (tools === undefined || typeof tools.definitions !== 'function') {
-      fail('ctx.tools 缺失或缺少 definitions()：dsh-tools 服务契约可能已变更')
+    const listTools =
+      tools === undefined ? undefined : TOOL_LIST_METHODS.find((method) => typeof tools[method] === 'function')
+    if (tools === undefined || listTools === undefined) {
+      fail(
+        `ctx.tools 缺失或缺少 ${TOOL_LIST_METHODS.map((method) => `${method}()`).join(' / ')}：dsh-tools 服务契约可能已变更`,
+      )
     } else {
-      const names = new Set(tools.definitions().map((tool) => tool.name))
+      console.log(`[probe] 工具清单取自 ctx.tools.${listTools}()`)
+      const names = new Set(tools[listTools]().map((tool) => tool.name))
       const missing = EXPECTED_TOOLS.filter((name) => !names.has(name))
       if (missing.length === 0) {
         pass(`8 个 browser tool 已注册：${EXPECTED_TOOLS.join(', ')}`)
@@ -113,7 +133,10 @@ async function main() {
   } finally {
     clearTimeout(timer)
     try {
-      await shutdown?.shutdown(failures.length === 0 ? 0 : 1)
+      await Promise.race([
+        shutdown?.shutdown(failures.length === 0 ? 0 : 1),
+        new Promise((resolve) => setTimeout(resolve, SHUTDOWN_TIMEOUT_MS)),
+      ])
     } catch {
       // 关停失败不覆盖断言结论
     }
