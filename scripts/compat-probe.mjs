@@ -9,6 +9,10 @@
  *
  * 退出码：全 PASS 为 0，任一断言失败为 1，启动失败 / 超时为 1。
  *
+ * 关停另设上限（PROBE_SHUTDOWN_TIMEOUT_MS，默认 3000ms）：等不到关停完成就打印
+ * 一行说明，然后照常输出结论并退出。上限只决定「等多久不再等」，不改变断言
+ * 口径与退出码——所有断言都在关停之前跑完。
+ *
  * 本文件同时可被静态检查导入，因此顶层不得有副作用：只有直接执行时才跑探针主体。
  */
 import process from 'node:process'
@@ -26,11 +30,56 @@ export const EXPECTED_TOOLS = [
   'browser_close',
 ]
 
+/**
+ * 工具清单方法：dsh 0.2.x 的 ctx.tools 只有 `definitions(scope?, toolSet?)`，
+ * dsh 0.3.0-rc.2 起改名并收窄为 `getAll(scope?)`（definitions 被移除）。
+ * 按新→旧顺序取第一个存在的方法，两个都没有才算契约变更。
+ */
+const TOOL_LIST_METHODS = ['getAll', 'definitions']
+
 const DEFAULT_TIMEOUT_MS = 90_000
+
+/**
+ * 关停等待上限。取值判据：
+ *   - 下限：dsh 0.2.x 的正常关停是毫秒级，这个值要远大于它，别把正常关停误判成卡住；
+ *   - 上限：dsh 0.3.0-rc.2 起 runProfile 的 shutdown() 迟迟不 resolve，dsh 自己的兜底
+ *     是 5s 后 process.exit() 强退整个进程，会把后面的结论行一起吞掉（dsh-compat.sh
+ *     第 3 层正是靠「运行时探针全部通过」这一行判定通过）；所以必须早于 5s 拿回控制权。
+ * 可用 PROBE_SHUTDOWN_TIMEOUT_MS 覆盖（调大时注意别越过 dsh 的 5s 兜底）。
+ * 超时分支会打一行日志留痕，避免「关停卡死」被静默吞掉。
+ */
+const DEFAULT_SHUTDOWN_TIMEOUT_MS = 3_000
+
+/** 读毫秒级超时环境变量；缺省或非法（非数字 / 负数）时回落到默认值。 */
+function readTimeoutMs(raw, fallback) {
+  if (raw === undefined || raw.trim() === '') return fallback
+  const value = Number(raw)
+  return Number.isFinite(value) && value >= 0 ? value : fallback
+}
+
+/**
+ * 取 `ctx.tools` 上可用的工具清单方法名（新→旧）：dsh 0.3.x 的 `getAll()` 优先，
+ * 0.2.x 的 `definitions()` 回退；两个都没有才算服务契约变更。抽出来便于直接测这三条分支。
+ */
+export function pickToolList(tools) {
+  if (tools === undefined || tools === null) return undefined
+  return TOOL_LIST_METHODS.find((method) => typeof tools[method] === 'function')
+}
+
+/** 契约变更时把 ctx.tools 现有的属性名列出来，省得排查时再跑一遍。 */
+function describeProperties(tools) {
+  try {
+    const keys = Object.keys(tools)
+    return `Object.keys=[${keys.join(', ')}]`
+  } catch {
+    return 'Object.keys 不可用'
+  }
+}
 
 async function main() {
   const profile = process.env.PROBE_PROFILE ?? 'ci'
   const timeoutMs = Number(process.env.PROBE_TIMEOUT_MS ?? DEFAULT_TIMEOUT_MS)
+  const shutdownTimeoutMs = readTimeoutMs(process.env.PROBE_SHUTDOWN_TIMEOUT_MS, DEFAULT_SHUTDOWN_TIMEOUT_MS)
   const failures = []
 
   const pass = (message) => console.log(`PASS ${message}`)
@@ -96,10 +145,15 @@ async function main() {
     }
 
     const tools = ctx.get('tools')
-    if (tools === undefined || typeof tools.definitions !== 'function') {
-      fail('ctx.tools 缺失或缺少 definitions()：dsh-tools 服务契约可能已变更')
+    const listTools = pickToolList(tools)
+    if (tools === undefined || listTools === undefined) {
+      const observed = tools === undefined ? 'ctx.tools 不存在' : `ctx.tools 现有属性：${describeProperties(tools)}`
+      fail(
+        `ctx.tools 缺失或缺少 ${TOOL_LIST_METHODS.map((method) => `${method}()`).join(' / ')}：dsh-tools 服务契约可能已变更（${observed}）`,
+      )
     } else {
-      const names = new Set(tools.definitions().map((tool) => tool.name))
+      console.log(`[probe] 工具清单取自 ctx.tools.${listTools}()`)
+      const names = new Set(tools[listTools]().map((tool) => tool.name))
       const missing = EXPECTED_TOOLS.filter((name) => !names.has(name))
       if (missing.length === 0) {
         pass(`8 个 browser tool 已注册：${EXPECTED_TOOLS.join(', ')}`)
@@ -112,11 +166,29 @@ async function main() {
     fail(`探针断言抛错：${detail}`)
   } finally {
     clearTimeout(timer)
+    let shutdownSettled = false
+    let shutdownTimer
     try {
-      await shutdown?.shutdown(failures.length === 0 ? 0 : 1)
-    } catch {
-      // 关停失败不覆盖断言结论
+      await Promise.race([
+        Promise.resolve(shutdown?.shutdown(failures.length === 0 ? 0 : 1)).then(() => {
+          shutdownSettled = true
+        }),
+        new Promise((resolve) => {
+          shutdownTimer = setTimeout(() => {
+            console.log(`[probe] shutdown 在 ${shutdownTimeoutMs}ms 内未完成，放弃等待，继续输出结论`)
+            resolve()
+          }, shutdownTimeoutMs)
+          shutdownTimer.unref?.()
+        }),
+      ])
+    } catch (error) {
+      // 关停失败不覆盖断言结论，但要留痕：静默吞掉会让「关停坏了」看不出来
+      const detail = error instanceof Error ? (error.stack ?? error.message) : String(error)
+      console.error(`[probe] 关停抛错（不影响断言结论）：${detail}`)
+    } finally {
+      clearTimeout(shutdownTimer)
     }
+    if (shutdownSettled) console.log('[probe] shutdown 已正常完成')
   }
 
   if (failures.length > 0) {
